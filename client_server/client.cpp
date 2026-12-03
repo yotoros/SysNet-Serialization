@@ -1,96 +1,154 @@
-// Это реализация клиента. Для него необходимо:
-// - создать файловый дескриптор сокета
-// - подключиться по адресу и прикрепить подключение к сокету
-// - читать/писать данные по сокету
-
-#include <network_common.hpp>
 
 #include <iostream>
 #include <string>
-#include <cstring>
-#include <exception>
+
+#include "network_common.hpp"
 
 int main()
 {
-    Startup();
+    if (!networkStartup())
+    {
+        std::cout << "Network startup failed\n";
+        return 1;
+    }
 
-    // Создаем файловый дескриптор сокета:
-    // - AF_INET означает "Address Family - internet IPv4"
-    // - SOCK_STREAM - это потоковый сокет, для взаимодействия по сети будет использоваться
-    //                 протокол транспортного уровня TCP (выполняется контроль передачи)
-    // - 0 - протокол выбирается автоматически, однако можно указать что-либо конкретное
-    socket_t sock = socket(AF_INET, SOCK_STREAM, 0);
+    socket_t sock = socket(AF_INET, SOCK_DGRAM, 0);
+
     if (sock == INVALID_SOCKET)
     {
-        std::cerr << "Error creating socket: " << std::strerror( errno ) << std::endl;
+        std::cout << "Socket creation failed\n";
+        networkCleanup();
         return 1;
     }
 
-    // На этом этапе пользователь вводит адрес сервера, к которому нужно подключиться
-    // Например, 127.0.0.1:25565
-    std::cout << "Enter IP-address to connect to [xxx.xxx.xxx.xxx:ppppp]:" << std::endl;
+    sockaddr_in serverAddress{};
+    serverAddress.sin_family = AF_INET;
+    serverAddress.sin_port = htons(12345);
+    serverAddress.sin_addr.s_addr = inet_addr("127.0.0.1");
 
-    std::string line;
-    std::getline(std::cin, line);
+    std::cout << "Connecting to server...\n";
 
-    std::string address;
-    short port;
-    try
-    {
-        size_t colon = line.find(':');
-        if (colon == std::string::npos)
-        {
-            throw std::exception{};
-        }
-        address = line.substr(0, colon);
-        port = static_cast<short>(std::stoi(line.substr(colon + 1)));
-    }
-    catch ( const std::exception& )
-    {
-        // Делаем защиту от дурачка, который неправильно ввел данные
-        std::cerr << "Error occured: wrong IP address format" << std::endl;
-        close(sock); // При любой ошибке и дальше нужно сначала закрыть сокет, а потом выйти
-        return 1;
-    }
+    std::string join = "JOIN";
 
-    // Этими действиями мы преобразуем введенный адрес к нужному внутреннему представлению
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    // Обратите внимание на функцию htons - она расшифровывается как
-    // Host TO Network Short - перевести порядок следования байт в числе типа short из хостового в сетевой
-    // Сетевой порядок следования байт - это Big Endian, а на хосте с архитектурой x86 - Little Endian.
-    addr.sin_port = htons(port);
-    inet_pton(AF_INET, address.c_str(), &addr.sin_addr);
+    sendto(sock, join.c_str(),
+           static_cast<netsize_t>(join.size()), 0,
+           reinterpret_cast<sockaddr*>(&serverAddress),
+           sizeof(serverAddress));
 
-    // Подключаемся к серверу по заданному адресу, тем самым закрепляя сокет за сервером
-    // Обратите внимание, что мы нашу структуру должны привести к более общему типу sockaddr
-    int rv = connect(sock, reinterpret_cast< sockaddr* >( &addr ), sizeof(sockaddr_in));
-    if (rv == -1)
-    {
-        std::cerr << "Error connecting to server: " << std::strerror( errno ) << std::endl;
-        close(sock);
-        return 1;
-    }
-
-    std::cout << "Connected, start writing messages!" << std::endl;
+    char buffer[256];
 
     while (true)
     {
-        // Вводим значения, пока не отправим Ctrl + D (Ctrl + C) или не введем .exit
-        std::getline(std::cin, line);
-        if (line == ".exit" || std::cin.eof())
+        int bytes = recvfrom(
+            sock, buffer, sizeof(buffer) - 1, 0,
+            nullptr, nullptr
+        );
+
+        if (bytes <= 0)
+            break;
+
+        buffer[bytes] = '\0';
+        std::string message(buffer);
+
+        if (message.rfind("WAIT|", 0) == 0)
         {
+            std::cout << message.substr(5) << '\n';
+            continue;
+        }
+
+        if (message.rfind("REJECT|", 0) == 0)
+        {
+            std::cout << message.substr(7) << '\n';
             break;
         }
 
-        // Отправляем данные на сервер с помощью send
-        // В Unix для тех же целей можно использовать write()
-        send(sock, line.c_str(), static_cast<netsize_t>(line.size()), 0);
+        if (message.rfind("ERROR|", 0) == 0)
+        {
+            std::cout << "Error: " << message.substr(6) << '\n';
+            continue;
+        }
+
+        if (message.rfind("STATE|", 0) != 0)
+            continue;
+
+        std::string parts[6];
+        size_t start = 0;
+        bool valid = true;
+
+        for (int i = 0; i < 5; i++)
+        {
+            size_t separator = message.find('|', start);
+
+            if (separator == std::string::npos)
+            {
+                valid = false;
+                break;
+            }
+
+            parts[i] = message.substr(start, separator - start);
+            start = separator + 1;
+        }
+
+        if (!valid)
+            continue;
+
+        parts[5] = message.substr(start);
+
+        if (parts[4].size() != 9)
+            continue;
+
+        int myPlayer = std::stoi(parts[1]);
+        int turn = std::stoi(parts[2]);
+
+        std::cout << "\nYou are player " << myPlayer
+                  << " (" << (myPlayer == 1 ? 'X' : 'O') << ")\n\n";
+
+        std::cout << " " << parts[4][0] << " | "
+                  << parts[4][1] << " | " << parts[4][2] << '\n';
+
+        std::cout << "---+---+---\n";
+
+        std::cout << " " << parts[4][3] << " | "
+                  << parts[4][4] << " | " << parts[4][5] << '\n';
+
+        std::cout << "---+---+---\n";
+
+        std::cout << " " << parts[4][6] << " | "
+                  << parts[4][7] << " | " << parts[4][8] << '\n';
+
+        std::cout << "\n" << parts[5] << '\n';
+
+        if (parts[3] == "WIN" || parts[3] == "DRAW")
+        {
+            std::cout << "Game over!\n";
+            break;
+        }
+
+        if (turn == myPlayer)
+        {
+            std::cout << "Your turn. Enter cell (1-9): ";
+
+            std::string input;
+            std::getline(std::cin, input);
+
+            if (input == ".exit")
+                break;
+
+            std::string move = "MOVE " + input;
+
+            sendto(sock, move.c_str(),
+                   static_cast<netsize_t>(move.size()), 0,
+                   reinterpret_cast<sockaddr*>(&serverAddress),
+                   sizeof(serverAddress));
+        }
+        else
+        {
+            std::cout << "Waiting for opponent...\n";
+        }
     }
 
-    // Закрываем сокет, вместе с ним соединение
-    close(sock);
+    closeSocket(sock);
+    networkCleanup();
 
-    Cleanup();
     return 0;
 }
